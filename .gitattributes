@@ -1,15 +1,6 @@
 # Force GitHub to recognize this as a Go project
 *.go linguist-language=Go
 
-# Mark shell scripts as test files (they won't count towards language detection)
+# Mark test files so they don't heavily influence language detection
 tests/*.sh linguist-documentation
-*.sh linguist-documentation
-
-# Mark test configs as documentation
 tests/configs/*.json linguist-documentation
-
-# Mark README files as documentation
-README*.md linguist-documentation
-
-# Mark Caddyfile as documentation
-Caddyfile linguist-documentation
