@@ -1,0 +1,51 @@
+{
+  "admin": {
+    "listen": "127.0.0.1:2019"
+  },
+  "apps": {
+    "events": {
+      "subscriptions": [
+        {
+          "events": ["started"],
+          "handlers": [
+            {
+              "handler": "exec",
+              "command": ["/bin/sh", "-c", "exit 1"],
+              "abort_on_error": true,
+              "work_dir": "."
+            }
+          ]
+        },
+        {
+          "events": ["started"],
+          "handlers": [
+            {
+              "handler": "exec",
+              "command": ["/bin/sh", "-c", "echo should-not-run > tests/logs/should_not_run.txt"],
+              "work_dir": "."
+            }
+          ]
+        }
+      ]
+    },
+    "http": {
+      "servers": {
+        "srv0": {
+          "listen": [":8080"],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "body": "abort_on_error test"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+
+

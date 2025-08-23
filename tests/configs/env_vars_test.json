@@ -1,0 +1,47 @@
+{
+  "admin": {
+    "listen": "127.0.0.1:2019"
+  },
+  "apps": {
+    "events": {
+      "subscriptions": [
+        {
+          "events": ["started"],
+          "handlers": [
+            {
+              "handler": "exec",
+              "command": ["tests/env_test.sh"],
+              "env": {
+                "EVENT_TYPE": "{event.name}",
+                "DOMAIN": "{event.data.identifier}",
+                "CERT_FILE": "{event.data.certificate_path}",
+                "KEY_FILE": "{event.data.private_key_path}",
+                "TIMESTAMP": "{event.time}",
+                "CUSTOM_VAR": "hello"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "http": {
+      "servers": {
+        "srv0": {
+          "listen": [":8080"],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "body": "env test"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+
+

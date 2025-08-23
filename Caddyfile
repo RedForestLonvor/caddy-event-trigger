@@ -1,0 +1,9 @@
+{
+  events {
+    on cert_obtained exec echo cert for {event.data.identifier} obtained at {event.data.certificate_path}
+  }
+}
+
+:8080 {
+  respond "ok"
+}
