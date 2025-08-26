@@ -24,7 +24,7 @@ This is an event handler plugin designed for Caddy v2 that allows executing exte
 go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
 
 # Build Caddy with the plugin
-xcaddy build --with github.com/redforest/caddy-events-trigger=.
+xcaddy build --with github.com/RedForestLonvor/caddy-event-trigger=.
 ```
 
 ## Configuration
@@ -35,6 +35,7 @@ xcaddy build --with github.com/redforest/caddy-events-trigger=.
 |--------|------|----------|---------|-------------|
 | `command` | `[]string` | Yes* | - | Command array to execute (each element is one argument) |
 | `shell` | `string` | No | - | Execute command through specified shell |
+| `shell_args` | `[]string` | No | - | Extra arguments passed to the shell before `-c` |
 | `timeout` | `duration` | No | Unlimited | Command execution timeout (e.g.: 30s, 5m, 1h) |
 | `work_dir` | `string` | No | Current directory | Working directory for command execution |
 | `env` | `map[string]string` | No | - | Additional environment variables (supports placeholders) |
@@ -79,6 +80,8 @@ xcaddy build --with github.com/redforest/caddy-events-trigger=.
   events {
     on cert_obtained exec ./my_script.sh
     on cert_obtained exec {
+      shell /bin/sh
+      shell_args -euxo pipefail
       command ./my_script.sh --cert {event.data.certificate_path}
       timeout 30s
       work_dir /tmp
@@ -200,6 +203,7 @@ xcaddy build --with github.com/redforest/caddy-events-trigger=.
             {
               "handler": "exec",
               "shell": "/bin/sh",
+              "shell_args": ["-euxo", "pipefail"],
               "command": ["set -e; echo 'Server started'; date | tee /var/log/caddy-start.log"]
             }
           ]

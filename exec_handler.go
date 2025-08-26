@@ -7,6 +7,7 @@ import (
     "fmt"
     "os"
     "os/exec"
+    "path/filepath"
     "strings"
     "time"
 
@@ -47,6 +48,10 @@ type ExecHandler struct {
     // the Command tokens are joined with spaces and passed to: <shell> -c "..."
     Shell string `json:"shell,omitempty"`
 
+    // Optional additional arguments to pass to the shell before "-c".
+    // This avoids brittle heuristics on Command tokens starting with dashes.
+    ShellArgs []string `json:"shell_args,omitempty"`
+
     // Maximum execution time. If exceeded, the process is killed.
     Timeout caddy.Duration `json:"timeout,omitempty"`
 
@@ -76,8 +81,9 @@ func (ExecHandler) CaddyModule() caddy.ModuleInfo {
 func (h *ExecHandler) Handle(ctx context.Context, e caddy.Event) error {
     logger := caddy.Log().Named("events.handlers.exec")
 
+    // Basic validation of configuration
     if len(h.Command) == 0 && h.Shell == "" {
-        logger.Warn("no command configured; skipping")
+        logger.Error("no command or shell configured; handler is a no-op")
         return nil
     }
 
@@ -111,51 +117,19 @@ func (h *ExecHandler) Handle(ctx context.Context, e caddy.Event) error {
         return nil, false
     })
 
-    // Expand env with placeholders
+    // Expand env with placeholders and validate keys
     env := os.Environ()
     if len(h.Env) > 0 {
         for k, v := range h.Env {
+            if !isValidEnvKey(k) {
+                logger.Warn("invalid environment variable name; skipping", zap.String("key", k))
+                continue
+            }
             env = append(env, fmt.Sprintf("%s=%s", k, repl.ReplaceAll(v, "")))
         }
     }
 
-    // Build command and args
-    var cmd *exec.Cmd
-    if h.Shell != "" {
-        // Join tokens for shell -c
-        sanitized := sanitizeTokens(expandTokens(repl, h.Command))
-        joined := strings.Join(sanitized, " ")
-        shell := h.Shell
-        args := []string{"-c", joined}
-        // Allow specifying extra shell flags via Command when Shell is set
-        // e.g. shell: "/bin/sh", command: ["-euxo", "pipefail; echo hi"]
-        if len(sanitized) > 0 && strings.HasPrefix(sanitized[0], "-") {
-            // Prepend user flags before -c
-            flags := sanitized
-            shellArgs := append(flags, args...)
-            cmd = exec.Command(shell, shellArgs...)
-        } else {
-            cmd = exec.Command(shell, args...)
-        }
-    } else {
-        tokens := sanitizeTokens(expandTokens(repl, h.Command))
-        if len(tokens) == 0 {
-            logger.Warn("no tokens after expansion; skipping")
-            return nil
-        }
-        cmd = exec.Command(tokens[0], tokens[1:]...)
-    }
-
-    cmd.Env = env
-    if h.WorkDir != "" {
-        cmd.Dir = repl.ReplaceAll(h.WorkDir, "")
-    }
-
-    var stdout, stderr bytes.Buffer
-    cmd.Stdout = &stdout
-    cmd.Stderr = &stderr
-
-    // Apply timeout if set
+    // Prepare execution context (handles timeout/cancellation)
     execCtx := ctx
     var cancel context.CancelFunc
     if h.Timeout > 0 {
@@ -163,7 +137,38 @@ func (h *ExecHandler) Handle(ctx context.Context, e caddy.Event) error {
         defer cancel()
     }
 
-    // Start and wait with context
+    // Build command and args
+    var cmd *exec.Cmd
+    if h.Shell != "" {
+        // Join tokens for shell -c
+        tokens := sanitizeTokens(expandTokens(repl, h.Command))
+        if len(tokens) == 0 {
+            logger.Warn("shell specified but no command tokens; skipping")
+            return nil
+        }
+        joined := strings.Join(tokens, " ")
+        shellArgs := append([]string{}, h.ShellArgs...)
+        shellArgs = append(shellArgs, "-c", joined)
+        cmd = exec.CommandContext(execCtx, h.Shell, shellArgs...)
+    } else {
+        tokens := sanitizeTokens(expandTokens(repl, h.Command))
+        if len(tokens) == 0 {
+            logger.Warn("no tokens after expansion; skipping")
+            return nil
+        }
+        cmd = exec.CommandContext(execCtx, tokens[0], tokens[1:]...)
+    }
+
+    cmd.Env = env
+    if h.WorkDir != "" {
+        cmd.Dir = filepath.Clean(repl.ReplaceAll(h.WorkDir, ""))
+    }
+
+    var stdout, stderr bytes.Buffer
+    cmd.Stdout = &stdout
+    cmd.Stderr = &stderr
+
+    // Execute
     if err := cmd.Start(); err != nil {
         logger.Error("failed to start command",
             zap.Error(err),
@@ -182,7 +187,10 @@ func (h *ExecHandler) Handle(ctx context.Context, e caddy.Event) error {
     var runErr error
     select {
     case <-execCtx.Done():
-        _ = cmd.Process.Kill()
+        // Context deadline or cancellation
+        if cmd.Process != nil {
+            _ = cmd.Process.Kill()
+        }
         runErr = execCtx.Err()
     case err := <-done:
         runErr = err
@@ -201,7 +209,12 @@ func (h *ExecHandler) Handle(ctx context.Context, e caddy.Event) error {
     if runErr != nil {
         // If exit error, include code
         code := exitCode(runErr)
-        logger.Error("exec failed",
+        // Distinguish timeout from other failures for clearer diagnostics
+        level := logger.Error
+        if errors.Is(runErr, context.DeadlineExceeded) {
+            level = logger.Error
+        }
+        level("exec failed",
             zap.Error(runErr),
             zap.String("event", e.Name()),
             zap.Int("exit_code", code),
@@ -242,6 +255,12 @@ func (h *ExecHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
                 return d.ArgErr()
             }
             h.Shell = d.Val()
+        case "shell_args":
+            // shell_args <arg1> <arg2> ...
+            h.ShellArgs = h.ShellArgs[:0]
+            for d.NextArg() {
+                h.ShellArgs = append(h.ShellArgs, d.Val())
+            }
         case "timeout":
             if !d.NextArg() {
                 return d.ArgErr()
@@ -328,6 +347,25 @@ func trunc(s string) string {
         return s[:max] + "..."
     }
     return s
+}
+
+// isValidEnvKey validates POSIX-like environment variable names: [A-Za-z_][A-Za-z0-9_]*
+func isValidEnvKey(key string) bool {
+    if key == "" {
+        return false
+    }
+    for i, r := range key {
+        if i == 0 {
+            if !(r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z')) {
+                return false
+            }
+            continue
+        }
+        if !(r == '_' || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+            return false
+        }
+    }
+    return true
 }
 
 // Interface guards

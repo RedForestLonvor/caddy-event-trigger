@@ -24,7 +24,7 @@
 go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
 
 # 构建包含插件的Caddy
-xcaddy build --with github.com/redforest/caddy-events-trigger=.
+xcaddy build --with github.com/RedForestLonvor/caddy-event-trigger=.
 ```
 
 ## 配置
@@ -35,6 +35,7 @@ xcaddy build --with github.com/redforest/caddy-events-trigger=.
 |------|------|------|--------|------|
 | `command` | `[]string` | 是* | - | 要执行的命令数组（每个元素是一个参数） |
 | `shell` | `string` | 否 | - | 通过指定的shell执行命令 |
+| `shell_args` | `[]string` | 否 | - | 在 `-c` 之前传给 shell 的额外参数 |
 | `timeout` | `duration` | 否 | 无限制 | 命令执行超时时间（如：30s, 5m, 1h） |
 | `work_dir` | `string` | 否 | 当前目录 | 命令执行的工作目录 |
 | `env` | `map[string]string` | 否 | - | 额外的环境变量（支持占位符） |
@@ -79,6 +80,8 @@ xcaddy build --with github.com/redforest/caddy-events-trigger=.
   events {
     on cert_obtained exec ./my_script.sh
     on cert_obtained exec {
+      shell /bin/sh
+      shell_args -euxo pipefail
       command ./my_script.sh --cert {event.data.certificate_path}
       timeout 30s
       work_dir /tmp
@@ -200,6 +203,7 @@ xcaddy build --with github.com/redforest/caddy-events-trigger=.
             {
               "handler": "exec",
               "shell": "/bin/sh",
+              "shell_args": ["-euxo", "pipefail"],
               "command": ["set -e; echo '服务器已启动'; date | tee /var/log/caddy-start.log"]
             }
           ]

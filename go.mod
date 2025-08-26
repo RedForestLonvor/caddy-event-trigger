@@ -1,6 +1,6 @@
-module github.com/redforest/caddy-events-trigger
+module github.com/RedForestLonvor/caddy-event-trigger
 
-go 1.24.5
+go 1.22
 
 require (
 	github.com/caddyserver/caddy/v2 v2.10.0
