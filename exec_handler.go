@@ -52,6 +52,11 @@ type ExecHandler struct {
     // This avoids brittle heuristics on Command tokens starting with dashes.
     ShellArgs []string `json:"shell_args,omitempty"`
 
+    // Script to run when using shell. If set, this exact string is passed to
+    // the shell via "-c" after placeholder expansion. Prefer this over trying
+    // to reconstruct a script from multiple tokens.
+    Script string `json:"script,omitempty"`
+
     // Maximum execution time. If exceeded, the process is killed.
     Timeout caddy.Duration `json:"timeout,omitempty"`
 
@@ -75,6 +80,25 @@ func (ExecHandler) CaddyModule() caddy.ModuleInfo {
         ID:  "events.handlers.exec",
         New: func() caddy.Module { return new(ExecHandler) },
     }
+}
+
+// Validate implements caddy.Validator.
+func (h *ExecHandler) Validate() error {
+    if h.Shell == "" && len(h.Command) == 0 {
+        return fmt.Errorf("either command or shell must be set")
+    }
+    if h.Shell != "" {
+        // When using a shell, prefer explicit script or single command token
+        if h.Script == "" && len(h.Command) != 1 {
+            return fmt.Errorf("when shell is set, provide script or a single command token")
+        }
+    }
+    if h.WorkDir != "" {
+        if fi, err := os.Stat(h.WorkDir); err != nil || !fi.IsDir() {
+            return fmt.Errorf("work_dir does not exist or is not a directory: %s", h.WorkDir)
+        }
+    }
+    return nil
 }
 
 // Handle executes the configured command when an event occurs.
@@ -140,18 +164,26 @@ func (h *ExecHandler) Handle(ctx context.Context, e caddy.Event) error {
     // Build command and args
     var cmd *exec.Cmd
     if h.Shell != "" {
-        // Join tokens for shell -c
-        tokens := sanitizeTokens(expandTokens(repl, h.Command))
-        if len(tokens) == 0 {
-            logger.Warn("shell specified but no command tokens; skipping")
-            return nil
+        // Prefer explicit script string when using a shell
+        var script string
+        if h.Script != "" {
+            script = repl.ReplaceAll(h.Script, "")
+        } else {
+            tokens := expandTokens(repl, h.Command)
+            if len(tokens) != 1 {
+                logger.Error("shell is set but script not provided; command must be a single script string")
+                if h.AbortOnError {
+                    return fmt.Errorf("%w: invalid configuration for shell execution", caddy.ErrEventAborted)
+                }
+                return nil
+            }
+            script = tokens[0]
         }
-        joined := strings.Join(tokens, " ")
         shellArgs := append([]string{}, h.ShellArgs...)
-        shellArgs = append(shellArgs, "-c", joined)
+        shellArgs = append(shellArgs, "-c", script)
         cmd = exec.CommandContext(execCtx, h.Shell, shellArgs...)
     } else {
-        tokens := sanitizeTokens(expandTokens(repl, h.Command))
+        tokens := expandTokens(repl, h.Command)
         if len(tokens) == 0 {
             logger.Warn("no tokens after expansion; skipping")
             return nil
@@ -164,64 +196,67 @@ func (h *ExecHandler) Handle(ctx context.Context, e caddy.Event) error {
         cmd.Dir = filepath.Clean(repl.ReplaceAll(h.WorkDir, ""))
     }
 
-    var stdout, stderr bytes.Buffer
+    // Capture outputs with bounded buffers
+    var stdout, stderr limitedBuffer
+    stdout.limit = 64 * 1024
+    stderr.limit = 64 * 1024
     cmd.Stdout = &stdout
     cmd.Stderr = &stderr
 
-    // Execute
-    if err := cmd.Start(); err != nil {
-        logger.Error("failed to start command",
-            zap.Error(err),
-            zap.String("event", e.Name()),
-            zap.String("cmd", strings.Join(cmd.Args, " ")),
-        )
-        if h.AbortOnError {
-            return caddy.ErrEventAborted
-        }
-        return nil
-    }
-
-    done := make(chan error, 1)
-    go func() { done <- cmd.Wait() }()
-
-    var runErr error
-    select {
-    case <-execCtx.Done():
-        // Context deadline or cancellation
-        if cmd.Process != nil {
-            _ = cmd.Process.Kill()
-        }
-        runErr = execCtx.Err()
-    case err := <-done:
-        runErr = err
-    }
+    // Execute and wait (CommandContext handles timeout/cancel)
+    runErr := cmd.Run()
 
     // Log outputs
     outStr := strings.TrimSpace(stdout.String())
     errStr := strings.TrimSpace(stderr.String())
     if outStr != "" {
-        logger.Debug("exec stdout", zap.String("event", e.Name()), zap.String("stdout", trunc(outStr)))
+        if stdout.truncated {
+            outStr = outStr + "... (truncated)"
+        }
+        logger.Debug("exec stdout", zap.String("event", e.Name()), zap.String("stdout", outStr))
     }
     if errStr != "" {
-        logger.Debug("exec stderr", zap.String("event", e.Name()), zap.String("stderr", trunc(errStr)))
+        if stderr.truncated {
+            errStr = errStr + "... (truncated)"
+        }
+        logger.Debug("exec stderr", zap.String("event", e.Name()), zap.String("stderr", errStr))
     }
 
     if runErr != nil {
-        // If exit error, include code
-        code := exitCode(runErr)
         // Distinguish timeout from other failures for clearer diagnostics
-        level := logger.Error
-        if errors.Is(runErr, context.DeadlineExceeded) {
-            level = logger.Error
+        if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+            logger.Error("exec timeout",
+                zap.Error(runErr),
+                zap.String("event", e.Name()),
+                zap.String("cmd", strings.Join(cmd.Args, " ")),
+            )
+        } else if _, ok := runErr.(*exec.ExitError); ok {
+            code := exitCode(runErr)
+            if h.AbortOnError {
+                logger.Error("exec exited with non-zero status",
+                    zap.Error(runErr),
+                    zap.String("event", e.Name()),
+                    zap.Int("exit_code", code),
+                    zap.String("cmd", strings.Join(cmd.Args, " ")),
+                )
+            } else {
+                logger.Warn("exec exited with non-zero status",
+                    zap.Error(runErr),
+                    zap.String("event", e.Name()),
+                    zap.Int("exit_code", code),
+                    zap.String("cmd", strings.Join(cmd.Args, " ")),
+                )
+            }
+        } else {
+            // Start or other unexpected failures
+            logger.Error("exec failed",
+                zap.Error(runErr),
+                zap.String("event", e.Name()),
+                zap.String("cmd", strings.Join(cmd.Args, " ")),
+            )
         }
-        level("exec failed",
-            zap.Error(runErr),
-            zap.String("event", e.Name()),
-            zap.Int("exit_code", code),
-            zap.String("cmd", strings.Join(cmd.Args, " ")),
-        )
         if h.AbortOnError {
-            return caddy.ErrEventAborted
+            return fmt.Errorf("%w: %v", caddy.ErrEventAborted, runErr)
         }
         return nil
     }
@@ -255,6 +290,12 @@ func (h *ExecHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
                 return d.ArgErr()
             }
             h.Shell = d.Val()
+        case "script":
+            // script <single string>
+            if !d.NextArg() {
+                return d.ArgErr()
+            }
+            h.Script = d.Val()
         case "shell_args":
             // shell_args <arg1> <arg2> ...
             h.ShellArgs = h.ShellArgs[:0]
@@ -322,12 +363,7 @@ func expandTokens(repl *caddy.Replacer, tokens []string) []string {
 
 // sanitizeTokens removes a leading "exec" token that may appear when using
 // the Caddyfile shorthand: on <event> exec <cmd> [args...]
-func sanitizeTokens(tokens []string) []string {
-    if len(tokens) > 0 && strings.EqualFold(tokens[0], "exec") {
-        return tokens[1:]
-    }
-    return tokens
-}
+func sanitizeTokens(tokens []string) []string { return tokens }
 
 // Helper: extract exit code if possible.
 func exitCode(err error) int {
@@ -348,6 +384,34 @@ func trunc(s string) string {
     }
     return s
 }
+
+// limitedBuffer is an io.Writer that stores up to 'limit' bytes.
+// It records whether the content was truncated.
+type limitedBuffer struct {
+    buf       bytes.Buffer
+    limit     int
+    truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+    if l.limit <= 0 {
+        return l.buf.Write(p)
+    }
+    remaining := l.limit - l.buf.Len()
+    if remaining <= 0 {
+        l.truncated = true
+        // pretend we consumed it to avoid blocking writers
+        return len(p), nil
+    }
+    if len(p) > remaining {
+        l.truncated = true
+        _, _ = l.buf.Write(p[:remaining])
+        return len(p), nil
+    }
+    return l.buf.Write(p)
+}
+
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // isValidEnvKey validates POSIX-like environment variable names: [A-Za-z_][A-Za-z0-9_]*
 func isValidEnvKey(key string) bool {
